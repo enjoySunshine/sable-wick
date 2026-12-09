@@ -704,7 +704,9 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
         return (input_sz / 2) * (1 - (output_sz / output_dim_scaled)) + (index + 0.5) / scale_dim - 0.5
       raise ValueError(f"invalid {coordinate_transformation_mode=}")
 
-    if antialias: raise NotImplementedError("antialias is not implemented")
+    # antialias only changes the linear/cubic kernels; nearest has no interpolation filter, so the flag
+    # is simply ignored there. Cubic antialiasing is not implemented yet.
+    if antialias and mode == "cubic": raise NotImplementedError("antialias is not implemented for mode='cubic'")
     axes = axes or list(range(X.ndim))
     input_shape = [cast(int, X.shape[a]) for a in axes]
     if sizes is not None:
@@ -722,11 +724,14 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
     perm = [a for a in range(X.ndim) if a not in axes] + axes
     X = X.permute(*perm)
 
-    indexes = []
-    for input_sz, output_sz, scale in zip(input_shape, sizes, scales):
-      indexes.append(_apply_transformation(input_sz, output_sz, scale, coordinate_transformation_mode))
+    # the linear antialias branch maps coordinates on the host and builds its own windowed taps,
+    # so it does not need (and must not force realization of) the standard arange-based indexes
+    if not (mode == "linear" and antialias):
+      indexes = []
+      for input_sz, output_sz, scale in zip(input_shape, sizes, scales):
+        indexes.append(_apply_transformation(input_sz, output_sz, scale, coordinate_transformation_mode))
 
-    if mode in ["nearest", "linear"]: indexes = [idx.clip(0, sz-1) for idx, sz in zip(indexes, input_shape)]
+      if mode in ["nearest", "linear"]: indexes = [idx.clip(0, sz-1) for idx, sz in zip(indexes, input_shape)]
 
     if mode == "nearest":
       mode_operations = {
@@ -739,7 +744,64 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
       indexes = [mode_operations[nearest_mode](idx).int() for idx in indexes]
       X = X[(..., *Tensor.meshgrid(*indexes))]
 
-    if mode == "linear":
+    if mode == "linear" and antialias:
+      # wide triangular footprint: each output cell gathers the input pixels under its radius,
+      # weights follow a triangle around the mapped center, out-of-range pixels are dropped and
+      # the kept weights are renormalized so they sum to one. With scale >= 1 the radius is 1 and
+      # this collapses to the ordinary two-tap bilinear path, leaving upscaling untouched.
+      import numpy as np
+      # resized axes were permuted to the tail; process the tail axes from last to first so reducing
+      # an inserted tap axis never shifts the positions of the axes still waiting to be handled
+      for dim in range(len(sizes) - 1, -1, -1):
+        ax = X.ndim - 1 - (len(sizes) - 1 - dim)
+        input_sz, output_sz, scale = input_shape[dim], sizes[dim], scales[dim]
+        # triangle half-support in input-pixel units: the footprint widens to 1/scale only when
+        # downscaling with antialias; for scale >= 1 it stays 1 so this is ordinary bilinear
+        radius = (1.0 / scale) if scale < 1.0 else 1.0
+        # rebuild the mapped centers on the host with the same mapping as _apply_transformation so the
+        # window extents are static and the branch does not depend on a realized arange tensor
+        host_index = np.arange(output_sz, dtype=np.float64)
+        if coordinate_transformation_mode == "half_pixel": centers_np = (host_index + 0.5) / scale - 0.5
+        elif coordinate_transformation_mode == "align_corners":
+          centers_np = host_index * (input_sz - 1) / (output_sz - 1) if output_sz != 1 else host_index * 0.0
+        elif coordinate_transformation_mode == "asymmetric": centers_np = host_index / scale
+        elif coordinate_transformation_mode == "pytorch_half_pixel":
+          centers_np = (host_index + 0.5) / scale - 0.5 if output_sz != 1 else host_index * 0.0
+        elif coordinate_transformation_mode == "half_pixel_symmetric":
+          centers_np = (input_sz / 2) * (1 - (output_sz / (input_sz * scale))) + (host_index + 0.5) / scale - 0.5
+        else: raise ValueError(f"invalid {coordinate_transformation_mode=}")
+        window_lo = [max(0, math.floor(c - radius)) for c in centers_np]
+        window_hi = [min(input_sz - 1, math.ceil(c + radius)) for c in centers_np]
+        n_taps = max(hi - lo + 1 for lo, hi in zip(window_lo, window_hi))
+        tap_axis = ax + 1
+        # weight/index tensors only vary on the resized axis and the inserted tap window (tap_axis);
+        # every other axis is a broadcastable 1 and expands against X's real shape at use time
+        cell_shape = [1] * X.ndim
+        cell_shape[ax] = output_sz
+        window_cell_shape = cell_shape[:tap_axis] + [1] + cell_shape[tap_axis:]
+        offset_shape = [1] * (X.ndim + 1)
+        offset_shape[tap_axis] = n_taps
+        tap_offsets = Tensor(np.arange(n_taps, dtype=np.int32).reshape(offset_shape))
+        window_start = Tensor(window_lo, dtype=dtypes.int32).reshape(window_cell_shape)
+        tap_index = (window_start + tap_offsets).clip(0, input_sz - 1)
+        # zero the weight of taps that fall outside the window before renormalizing
+        window_len = Tensor([hi - lo + 1 for lo, hi in zip(window_lo, window_hi)],
+                            dtype=dtypes.int32).reshape(window_cell_shape)
+        index = Tensor(centers_np.astype(np.float32)).reshape(window_cell_shape)
+        in_window = tap_offsets < window_len
+        weight = (1.0 - (tap_index - index).abs() / radius).maximum(0.0) * in_window.cast(X.dtype)
+        weight = weight / weight.sum(axis=tap_axis, keepdim=True)
+        # gather needs index and data to share the same rank. Fold the tap window into the resized axis
+        # (output_sz * n_taps), then expand every non-resized axis to X's real shape so gather returns
+        # the full tensor; finally split the window back out and reduce over it
+        folded_base_shape = [*cell_shape[:ax], output_sz * n_taps, *cell_shape[ax + 1:]]
+        folded_full_shape = [*X.shape[:ax], output_sz * n_taps, *X.shape[ax + 1:]]
+        window_out_shape = [*X.shape[:ax], output_sz, n_taps, *X.shape[ax + 1:]]
+        folded_index = tap_index.reshape(folded_base_shape).expand(folded_full_shape)
+        gathered = X.gather(ax, folded_index).reshape(window_out_shape)
+        X = (gathered * weight).sum(axis=tap_axis)
+
+    if mode == "linear" and not antialias:
       expand = list(X.shape)
       for i in range(-len(sizes), 0):
         reshape, index = [1] * X.ndim, indexes[i]

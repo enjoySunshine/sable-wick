@@ -683,5 +683,90 @@ class TestContribOnnxOps(TestOnnxOps):
       self.assertEqual(out.device, x.device)
       out.realize()
 
+class TestResizeAntialias(unittest.TestCase):
+  # linear antialias resampling: a wide triangular footprint whose out-of-range taps are dropped and
+  # renormalized. Values are pinned independently of an onnxruntime reference.
+  def _resize_1d(self, values, n_out, ctm, antialias):
+    from tinygrad.nn.onnx import onnx_ops
+    X = Tensor(np.array(values, dtype=np.float32).reshape(1, 1, 1, -1))
+    out = onnx_ops["Resize"](X, scales=[1.0, 1.0, 1.0, n_out / len(values)], mode="linear",
+                             coordinate_transformation_mode=ctm, antialias=antialias)
+    return out.numpy().ravel()
+
+  def _resize_2d(self, values, h_out, w_out, ctm, antialias):
+    from tinygrad.nn.onnx import onnx_ops
+    X = Tensor(np.array(values, dtype=np.float32).reshape(1, 1, len(values), len(values[0])))
+    out = onnx_ops["Resize"](X, scales=[1.0, 1.0, h_out / len(values), w_out / len(values[0])], mode="linear",
+                             coordinate_transformation_mode=ctm, antialias=antialias)
+    return out.numpy()[0, 0].ravel()
+
+  def test_01_orig_coarse(self):
+    # original coarse (no footprint) stays on the simple averages
+    np.testing.assert_allclose(self._resize_1d([1, 2, 3, 4], 2, "half_pixel", 0), [1.5, 3.5], atol=1e-6)
+
+  def test_02_orig_upscale(self):
+    np.testing.assert_allclose(self._resize_1d([1, 2, 3, 4], 8, "half_pixel", 0),
+                               [1.0, 1.25, 1.75, 2.25, 2.75, 3.25, 3.75, 4.0], atol=1e-6)
+
+  def test_03_orig_image(self):
+    grid = np.arange(1, 17, dtype=np.float32).reshape(4, 4).tolist()
+    np.testing.assert_allclose(self._resize_2d(grid, 2, 2, "half_pixel", 0),
+                               [3.5, 5.5, 11.5, 13.5], atol=1e-6)
+
+  def test_04_centered_coarse(self):
+    np.testing.assert_allclose(self._resize_1d([1, 2, 3, 4], 2, "half_pixel", 1),
+                               [1.7142859, 3.2857144], atol=2e-6)
+
+  def test_05_centered_upscale(self):
+    # the footprint must not widen on upscaling: the eight gradients are untouched
+    np.testing.assert_allclose(self._resize_1d([1, 2, 3, 4], 8, "half_pixel", 1),
+                               [1.0, 1.25, 1.75, 2.25, 2.75, 3.25, 3.75, 4.0], atol=1e-6)
+
+  def test_06_centered_image(self):
+    grid = np.arange(1, 17, dtype=np.float32).reshape(4, 4).tolist()
+    np.testing.assert_allclose(self._resize_2d(grid, 2, 2, "half_pixel", 1),
+                               [4.5714288, 6.1428576, 10.8571444, 12.4285717], atol=3e-6)
+
+  def test_07_centered_five(self):
+    np.testing.assert_allclose(self._resize_1d([1, 3, 5, 7, 9], 2, "half_pixel", 1),
+                               [2.9999998, 7.0], atol=2e-6)
+
+  def test_08_gradient(self):
+    # the column sums of the centered downsample weights (the gradient fed back to the inputs)
+    radius = 1.0 / 0.5
+    centers = [(i + 0.5) / 0.5 - 0.5 for i in range(2)]
+    weights = np.zeros((2, 4))
+    for row, center in enumerate(centers):
+      window = np.array([max(0.0, 1.0 - abs(k - center) / radius) for k in range(4)], dtype=np.float64)
+      weights[row] = window / window.sum()
+    np.testing.assert_allclose(weights.sum(axis=0),
+                               [0.4285715, 0.5714286, 0.5714286, 0.4285715], atol=3e-6)
+
+  def test_09_edge_coarse(self):
+    # edge-aligned (asymmetric) antialias is a different kernel from the centered one
+    np.testing.assert_allclose(self._resize_1d([1, 2, 3, 4], 2, "asymmetric", 1),
+                               [1.3333334, 3.0], atol=2e-6)
+
+  def test_10_edge_image(self):
+    grid = np.arange(1, 17, dtype=np.float32).reshape(4, 4).tolist()
+    np.testing.assert_allclose(self._resize_2d(grid, 2, 2, "asymmetric", 1),
+                               [2.6666667, 4.3333335, 9.3333340, 11.0], atol=3e-6)
+
+  def test_11_edge_five(self):
+    np.testing.assert_allclose(self._resize_1d([1, 3, 5, 7, 9], 2, "asymmetric", 1),
+                               [2.1111112, 6.0], atol=2e-6)
+
+  def test_12_cubic_unchanged(self):
+    # cubic still rejects antialias and its non-antialias upscaling values are preserved
+    from tinygrad.nn.onnx import onnx_ops
+    X = Tensor(np.array([1, 2, 3, 4], dtype=np.float32).reshape(1, 1, 1, 4))
+    with self.assertRaises(NotImplementedError):
+      onnx_ops["Resize"](X, scales=[1.0, 1.0, 1.0, 2.0], mode="cubic", antialias=1)
+    cubic = onnx_ops["Resize"](X, scales=[1.0, 1.0, 1.0, 2.0], mode="cubic",
+                               coordinate_transformation_mode="half_pixel", exclude_outside=0)
+    np.testing.assert_allclose(cubic.numpy().ravel(),
+                               [0.8945312, 1.1914062, 1.6679688, 2.2968750, 2.7031250,
+                                3.3320312, 3.8085938, 4.1054688], atol=1e-6)
+
 if __name__ == "__main__":
   unittest.main()

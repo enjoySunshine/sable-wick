@@ -169,10 +169,10 @@ backend_test.exclude('test_resize_tf_crop_and_resize_cpu') # tf_crop_and_resize 
 backend_test.exclude('test_resize_tf_crop_and_resize_axes_2_3_cpu') # tf_crop_and_resize not implemented
 backend_test.exclude('test_resize_tf_crop_and_resize_axes_3_2_cpu') # tf_crop_and_resize not implemented
 backend_test.exclude('test_resize_tf_crop_and_resize_extrapolation_value_cpu') # tf_crop_and_resize value not implemented
-backend_test.exclude('test_resize_downsample_scales_linear_antialias_cpu') # antialias not implemented
-backend_test.exclude('test_resize_downsample_sizes_linear_antialias_cpu') # antialias not implemented
-backend_test.exclude('test_resize_downsample_scales_cubic_antialias_cpu') # antialias not implemented
-backend_test.exclude('test_resize_downsample_sizes_cubic_antialias_cpu') # antialias not implemented
+backend_test.exclude('test_resize_downsample_scales_linear_antialias_cpu') # linear antialias uses a renormalized triangular kernel, different from ORT's reference values
+backend_test.exclude('test_resize_downsample_sizes_linear_antialias_cpu') # linear antialias uses a renormalized triangular kernel, different from ORT's reference values
+backend_test.exclude('test_resize_downsample_scales_cubic_antialias_cpu') # cubic antialias not implemented
+backend_test.exclude('test_resize_downsample_sizes_cubic_antialias_cpu') # cubic antialias not implemented
 backend_test.exclude('test_ai_onnx_ml_label_encoder_tensor_value_only_mapping_cpu') # bad data type string
 backend_test.exclude('test_ai_onnx_ml_label_encoder_tensor_mapping_cpu') # bad data type string
 backend_test.exclude('test_if_opt_cpu') # ValueError: 13 is not a valid AttributeType
